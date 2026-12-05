@@ -152,6 +152,9 @@ class ConnectionError(Exception):
     """Custom exception for network connection errors"""
     pass
 
+from core import telegram_port
+telegram_port.install()
+
 class Bot(Client):
     def __init__(self):
         # NOTE: Don't call setup_event_loop() here - let the entry point (bot.py) handle it
@@ -234,6 +237,16 @@ class Bot(Client):
         self._last_ping_time = 0
         self._connection_errors = []
 
+    async def _release_storage_after_failed_start(self):
+        # A failed connect() leaves the session storage open and still holding
+        # its .session.lock, so the next attempt would open it a second time.
+        if self.is_connected:
+            return
+        try:
+            await self.storage.close()
+        except Exception as e:
+            logger.debug("Session storage cleanup after failed start: %s", e)
+
     async def start(self):
         """Start the bot with improved error handling"""
         for attempt in range(MAX_RETRIES):
@@ -245,8 +258,14 @@ class Bot(Client):
                     except Exception:
                         pass
                 
-                await super().start()
+                await telegram_port.select_port()
+                try:
+                    await super().start()
+                except BaseException:
+                    await self._release_storage_after_failed_start()
+                    raise
                 self._is_connected = True
+                telegram_port.remember()
                 from core.owner_settings import owner_settings
                 await owner_settings.start((await self.get_me()).id)
                 from core.chat_log import chat_logger
@@ -365,6 +384,8 @@ class Bot(Client):
                 # Handle network-related OS errors
                 wait_time = RETRY_DELAY * (2 ** attempt)
                 logger.warning(f"Network error: {e}. Retrying in {wait_time} seconds...")
+                # Hosts that proxy outbound 443 close MTProto; try another Telegram port.
+                telegram_port.rotate()
                 await asyncio.sleep(wait_time)
             except Exception as e:
                 error_str = str(e).lower()

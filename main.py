@@ -264,6 +264,7 @@ class Bot(Client):
                     await self._release_storage_after_failed_start()
                     raise
                 self._is_connected = True
+                telegram_port.remember()
                 from core.owner_settings import owner_settings
                 await owner_settings.start((await self.get_me()).id)
                 from core.chat_log import chat_logger

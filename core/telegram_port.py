@@ -4,11 +4,13 @@ Some hosts (e.g. Instabox) pass outbound TCP 443 through an HTTPS-only proxy,
 which closes MTProto connections. Telegram data centres also listen on 5222
 and 80, so every client in the process can be moved to one of those.
 
-TG_PORT pins a port; without it the bot rotates ports when startup fails.
+TG_PORT pins a port; without it the bot rotates ports when startup fails and
+remembers the one that worked, so later starts use it straight away.
 """
 
 import logging
 import os
+from pathlib import Path
 
 logger = logging.getLogger(__name__)
 
@@ -18,6 +20,31 @@ FALLBACK_PORTS = (443, 5222, 80)
 _port = DEFAULT_PORT
 _pinned = False
 _installed = False
+
+_STATE_FILE = Path(__file__).resolve().parent.parent / "local_db" / "telegram_port"
+
+
+def _read_saved_port():
+    try:
+        port = int(_STATE_FILE.read_text().strip())
+    except (OSError, ValueError):
+        return None
+    return port if port in FALLBACK_PORTS else None
+
+
+def remember() -> None:
+    """Persist the port the bot just connected on. Never fatal."""
+    if _pinned or _read_saved_port() == _port:
+        return
+    try:
+        if _port == DEFAULT_PORT:
+            _STATE_FILE.unlink(missing_ok=True)
+        else:
+            _STATE_FILE.parent.mkdir(parents=True, exist_ok=True)
+            _STATE_FILE.write_text(str(_port))
+            logger.info("Telegram port %s saved for future starts", _port)
+    except OSError as e:
+        logger.debug("Could not save Telegram port: %s", e)
 
 
 def current_port() -> int:
@@ -62,6 +89,12 @@ def install() -> None:
         _port = env_port
         _pinned = True
         logger.info("Telegram port pinned by TG_PORT: %s", _port)
+        return
+
+    saved_port = _read_saved_port()
+    if saved_port is not None:
+        _port = saved_port
+        logger.info("Using saved Telegram port: %s", _port)
 
 
 def rotate() -> bool:

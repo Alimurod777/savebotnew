@@ -234,6 +234,16 @@ class Bot(Client):
         self._last_ping_time = 0
         self._connection_errors = []
 
+    async def _release_storage_after_failed_start(self):
+        # A failed connect() leaves the session storage open and still holding
+        # its .session.lock, so the next attempt would open it a second time.
+        if self.is_connected:
+            return
+        try:
+            await self.storage.close()
+        except Exception as e:
+            logger.debug("Session storage cleanup after failed start: %s", e)
+
     async def start(self):
         """Start the bot with improved error handling"""
         for attempt in range(MAX_RETRIES):
@@ -245,7 +255,11 @@ class Bot(Client):
                     except Exception:
                         pass
                 
-                await super().start()
+                try:
+                    await super().start()
+                except BaseException:
+                    await self._release_storage_after_failed_start()
+                    raise
                 self._is_connected = True
                 from core.owner_settings import owner_settings
                 await owner_settings.start((await self.get_me()).id)

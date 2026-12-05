@@ -67,6 +67,26 @@ def test_damaged_override_never_reactivates_env(tmp_path, data):
     assert ChatLogSettings(path, -1001).policy == LogPolicy(source='invalid')
 
 
+def test_restore_accepts_int64_ids_as_mongodb_returns_them(tmp_path, monkeypatch):
+    import bson
+
+    stored = bson.decode(bson.encode({
+        'override': True, 'chat_id': -1001234567890, 'enabled': True,
+        'excluded_user_ids': [7000000001, 5]}))
+    assert type(stored['chat_id']) is not int
+    collection = SimpleNamespace(find_one=AsyncMock(return_value=stored), update_one=AsyncMock())
+    monkeypatch.setattr(chat_log, '_settings_collection', lambda: collection)
+
+    async def run():
+        settings = ChatLogSettings(tmp_path / 'log.json', 0)
+        await settings.startup_sync(42)
+        assert settings.sync_status == 'synced'
+        assert settings.policy == LogPolicy(-1001234567890, True, 'owner', (5, 7000000001))
+        assert type(settings.policy.chat_id) is int
+        assert all(type(uid) is int for uid in settings.policy.excluded_user_ids)
+    asyncio.run(run())
+
+
 def test_failed_save_retains_live_policy_and_cleans_tmp(tmp_path, monkeypatch):
     async def run():
         settings = ChatLogSettings(tmp_path / 'log.json', -1001)

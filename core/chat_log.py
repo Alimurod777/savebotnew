@@ -53,6 +53,12 @@ def _settings_collection():
     return db.get_collection('bot_settings') if db is not None else None
 
 
+def _is_int(value) -> bool:
+    # MongoDB returns 64-bit values (channel ids, newer user ids) as bson Int64,
+    # an int subclass, so an exact type check rejects what this module stored.
+    return isinstance(value, int) and not isinstance(value, bool)
+
+
 class ChatLogSettings:
     def __init__(self, path: Optional[Path] = None, env_chat_id: int = LOG_CHANNEL_ID):
         self.path = path or Path('data/chat_log.json')
@@ -69,14 +75,15 @@ class ChatLogSettings:
         if type(data.get('override')) is not bool:
             raise ValueError('Invalid chat log override')
         excluded = data.get('excluded_user_ids', [])
-        if not isinstance(excluded, list) or any(type(uid) is not int or uid <= 0 for uid in excluded):
+        if not isinstance(excluded, list) or any(not _is_int(uid) or uid <= 0 for uid in excluded):
             raise ValueError('Invalid chat log excluded users')
-        excluded = tuple(sorted(set(excluded)))
+        excluded = tuple(sorted({int(uid) for uid in excluded}))
         if not data['override']:
             return LogPolicy(self.env_chat_id, bool(self.env_chat_id), excluded_user_ids=excluded)
         chat_id, enabled = data['chat_id'], data['enabled']
-        if type(chat_id) is not int or chat_id > 0 or type(enabled) is not bool:
+        if not _is_int(chat_id) or chat_id > 0 or type(enabled) is not bool:
             raise ValueError('Invalid chat log policy')
+        chat_id = int(chat_id)
         if enabled and not chat_id:
             raise ValueError('Missing destination')
         return LogPolicy(chat_id, enabled, 'owner', excluded)

@@ -4,18 +4,23 @@ Some hosts (e.g. Instabox) pass outbound TCP 443 through an HTTPS-only proxy,
 which closes MTProto connections. Telegram data centres also listen on 5222
 and 80, so every client in the process can be moved to one of those.
 
-TG_PORT pins a port; without it the bot rotates ports when startup fails and
-remembers the one that worked, so later starts use it straight away.
+TG_PORT pins a port; without it the bot probes the ports before connecting,
+uses the first one Telegram answers on and remembers it for later starts.
 """
 
+import asyncio
 import logging
 import os
+import struct
+import time
 from pathlib import Path
 
 logger = logging.getLogger(__name__)
 
 DEFAULT_PORT = 443
 FALLBACK_PORTS = (443, 5222, 80)
+# Port filtering is per host, not per data centre, so one DC is enough to probe.
+PROBE_HOST = "149.154.167.51"
 
 _port = DEFAULT_PORT
 _pinned = False
@@ -77,8 +82,9 @@ def install() -> None:
 
     def patched_init(self, *args, **kwargs):
         original_init(self, *args, **kwargs)
-        # Only the direct default port is rewritten: proxies and test servers keep theirs.
-        if _port != DEFAULT_PORT and not self.proxy and self.address[1] == DEFAULT_PORT:
+        # Only direct Telegram ports are rewritten: proxies and test servers keep theirs.
+        if (not self.proxy and not self.test_mode
+                and self.address[1] in FALLBACK_PORTS and self.address[1] != _port):
             self.address = (self.address[0], _port)
 
     Connection.__init__ = patched_init
@@ -95,6 +101,46 @@ def install() -> None:
     if saved_port is not None:
         _port = saved_port
         logger.info("Using saved Telegram port: %s", _port)
+
+
+async def _answers(host: str, port: int, timeout: float) -> bool:
+    """True when a Telegram data centre replies to an unauthenticated req_pq on this port."""
+    try:
+        reader, writer = await asyncio.wait_for(asyncio.open_connection(host, port), timeout)
+    except (OSError, asyncio.TimeoutError):
+        return False
+    try:
+        msg_id = (int(time.time() * 2 ** 32) // 4) * 4
+        body = struct.pack("<qqiI", 0, msg_id, 20, 0xBE7E8EF1) + os.urandom(16)
+        # 0xef selects the abridged transport; the next byte is the length in 4-byte words.
+        writer.write(b"\xef" + bytes([len(body) // 4]) + body)
+        await writer.drain()
+        return bool(await asyncio.wait_for(reader.read(1), timeout))
+    except (OSError, asyncio.TimeoutError):
+        return False
+    finally:
+        writer.close()
+
+
+async def select_port(timeout: float = 5.0) -> int:
+    """Pick a port Telegram actually answers on, before the client connects.
+
+    The library retries a dead port forever once a session is authorised, so the
+    choice cannot wait for a start failure.
+    """
+    global _port
+    if not _installed or _pinned:
+        return _port
+    candidates = [_port] + [p for p in FALLBACK_PORTS if p != _port]
+    for port in candidates:
+        if await _answers(PROBE_HOST, port, timeout):
+            if port != _port:
+                logger.warning("Telegram port %s is not answering, using %s", _port, port)
+                _port = port
+            remember()
+            return _port
+    logger.warning("No Telegram port answered the probe %s; keeping %s", candidates, _port)
+    return _port
 
 
 def rotate() -> bool:

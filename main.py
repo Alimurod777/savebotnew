@@ -258,6 +258,7 @@ class Bot(Client):
                     except Exception:
                         pass
                 
+                await telegram_port.select_port()
                 try:
                     await super().start()
                 except BaseException:

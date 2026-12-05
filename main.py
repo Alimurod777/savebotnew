@@ -152,6 +152,9 @@ class ConnectionError(Exception):
     """Custom exception for network connection errors"""
     pass
 
+from core import telegram_port
+telegram_port.install()
+
 class Bot(Client):
     def __init__(self):
         # NOTE: Don't call setup_event_loop() here - let the entry point (bot.py) handle it
@@ -379,6 +382,8 @@ class Bot(Client):
                 # Handle network-related OS errors
                 wait_time = RETRY_DELAY * (2 ** attempt)
                 logger.warning(f"Network error: {e}. Retrying in {wait_time} seconds...")
+                # Hosts that proxy outbound 443 close MTProto; try another Telegram port.
+                telegram_port.rotate()
                 await asyncio.sleep(wait_time)
             except Exception as e:
                 error_str = str(e).lower()

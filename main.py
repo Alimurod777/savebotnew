@@ -154,6 +154,8 @@ class ConnectionError(Exception):
 
 from core import telegram_port
 telegram_port.install()
+from core import placeholder_text
+placeholder_text.install()
 
 class Bot(Client):
     def __init__(self):

@@ -4065,6 +4065,9 @@ async def monitored_channel_handler(client: Client, message: Message):
     monitor_entry = channel_monitor.get_channel(int(chat_id))
     if not monitor_entry or not monitor_entry.enabled:
         return
+    # Protection-only entries block user requests but copy nothing.
+    if not monitor_entry.target_chat_id:
+        return
 
     message_id = getattr(message, "id", None)
     if not message_id or message_id <= getattr(monitor_entry, "last_forwarded_id", 0):
@@ -4073,7 +4076,7 @@ async def monitored_channel_handler(client: Client, message: Message):
     lock_key = (int(chat_id), getattr(message, "media_group_id", None) or int(message_id))
     async with _channel_monitor_lock(lock_key):
         latest = channel_monitor.get_channel(int(chat_id))
-        if not latest or not latest.enabled:
+        if not latest or not latest.enabled or not latest.target_chat_id:
             return
         if int(message_id) <= latest.last_forwarded_id:
             return

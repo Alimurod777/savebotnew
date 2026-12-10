@@ -52,17 +52,6 @@ RELAY_CHANNEL_ID = int(_get("RELAY_CHANNEL_ID", "0"))
 BANNED_MESSAGE = f"To use this bot, please contact the owner: @{OWNER_USERNAME}" if OWNER_USERNAME else ""
 
 # ============================================================================
-# Force Subscription (Majburiy Obuna)
-# ============================================================================
-FORCE_SUB_ENABLED = _get("FORCE_SUB_ENABLED", "false").lower() == "true"
-
-FORCE_SUB_CHANNELS = [
-    # {"chat_id": "@your_channel", "title": "Asosiy Kanal"},
-]
-
-FORCE_SUB_ADMIN_IDS = [OWNER_ID] if OWNER_ID else []
-
-# ============================================================================
 # Operatsion sozlamalar (secret emas, xavfsiz)
 # ============================================================================
 TEMP_DOWNLOAD_DIR = _get("TEMP_DOWNLOAD_DIR", "downloads/temp")

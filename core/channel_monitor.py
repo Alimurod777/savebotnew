@@ -1,8 +1,10 @@
 """
-core/channel_monitor.py — Yuklab taqiqlangan kanal monitoring tizimi.
+core/channel_monitor.py — Himoyalangan kanallar ro'yxati.
 
-Owner yuklab taqiqlangan kanallarni qo'shadi, bot shu kanallardan yangi
-postlarni avtomatik ko'chiradi (owner'ning user session'i orqali).
+Owner kanal qo'shadi: shundan keyin oddiy foydalanuvchilar bu kanaldan kontent
+ololmaydi (core/restricted_channel_guard.py). Ixtiyoriy target_chat_id berilsa,
+bot shu kanalning yangi postlarini o'sha chatga ham ko'chiradi (owner'ning user
+session'i orqali).
 
 Arxitektura:
   - JSON storage: data/channel_monitor/channels.json
@@ -43,7 +45,7 @@ _CHANNELS_FILE = os.path.join(_DATA_DIR, "channels.json")
 class MonitoredChannel:
     """Yuklab taqiqlangan kanal."""
     channel_id: int                    # Manba kanal ID (masalan -1001234567890)
-    target_chat_id: int                # Nusxa yuboriladigan chat ID
+    target_chat_id: int = 0            # Nusxa yuboriladigan chat ID; 0 = faqat himoya
     label: str = ""                    # Ixtiyoriy nom/label
     enabled: bool = True               # Yoqilgan/o'chirilgan
     added_at: float = field(default_factory=time.time)
@@ -56,7 +58,7 @@ class MonitoredChannel:
     def from_dict(cls, d: dict) -> MonitoredChannel:
         return cls(
             channel_id=d["channel_id"],
-            target_chat_id=d["target_chat_id"],
+            target_chat_id=d.get("target_chat_id") or 0,
             label=d.get("label", ""),
             enabled=d.get("enabled", True),
             added_at=d.get("added_at", 0),
@@ -114,7 +116,7 @@ class ChannelMonitor:
 
     # ── CRUD ─────────────────────────────────────────────────────
 
-    async def add_channel(self, channel_id: int, target_chat_id: int,
+    async def add_channel(self, channel_id: int, target_chat_id: int = 0,
                           label: str = "") -> MonitoredChannel:
         """Kanal qo'shish. Mavjud bo'lsa yangilaydi."""
         async with self._lock:

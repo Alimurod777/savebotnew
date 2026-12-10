@@ -17,7 +17,7 @@ Commands:
   /disable_global_sessions
   /stats
   /maintenance <on|off>
-  /addchannel <channel_id> <target_chat_id> [label]
+  /addchannel <channel_id> [target_chat_id] [label]
   /removechannel <channel_id>
   /channels
   /togglechannel <channel_id> <on|off>
@@ -878,11 +878,11 @@ async def cmd_ownerhelp(client: Client, message: Message):
         "`/removepremium` — tizim sessiyasini o'chirish\n"
         "`/premiumstatus` — tizim sessiyasi holati\n"
         "`/checkpremium <id|@user>` — premium tekshirish\n\n"
-        "**Kanal monitor va owner grab:**\n"
-        "`/addchannel <channel_id> <target_chat_id> [label]` - Kanalni monitor qilish\n"
-        "`/removechannel <channel_id>` - Monitor ro'yxatidan olib tashlash\n"
-        "`/channels` - Monitor qilingan kanallar ro'yxati\n"
-        "`/togglechannel <channel_id> <on|off>` - Kanal monitorini yoq/o'chir\n"
+        "**Kanal himoyasi va owner grab:**\n"
+        "`/addchannel <channel_id> [target_chat_id] [label]` - Kanalni himoyalash: userlar undan kontent ololmaydi\n"
+        "`/removechannel <channel_id>` - Himoyani olib tashlash\n"
+        "`/channels` - Himoyalangan kanallar ro'yxati\n"
+        "`/togglechannel <channel_id> <on|off>` - Himoyani yoq/o'chir\n"
         "`/grab <t.me/link>` - Shu chat useri nomidan linkni ishlatish\n"
         "`/grab <uid> <t.me/link>` - Owner: linkni berilgan user nomidan ishlatish\n\n"
         "**Avto diagnostika:**\n"
@@ -1468,11 +1468,11 @@ def _parse_channel_id(raw: str) -> Optional[int]:
 @persist_owner_change
 async def cmd_addchannel(client: Client, message: Message):
     """
-    Owner: /addchannel <channel_id> <target_chat_id> [label]
+    Owner: /addchannel <channel_id> [target_chat_id] [label]
 
-    Yuklab taqiqlangan kanalni kuzatishga qo'shish.
-    channel_id — manba kanal (masalan -1001234567890 yoki 1234567890)
-    target_chat_id — nusxa yuboriladigan chat (masalan owner'ning ID si)
+    Kanalni himoyalash: oddiy foydalanuvchilar undan kontent ololmaydi.
+    channel_id — kanal (masalan -1001234567890 yoki 1234567890)
+    target_chat_id — ixtiyoriy; berilsa yangi postlar shu chatga nusxalanadi
     label — ixtiyoriy nom
     """
     if not _owner(message):
@@ -1481,32 +1481,42 @@ async def cmd_addchannel(client: Client, message: Message):
         await message.reply("❌ Channel monitor moduli mavjud emas.")
         return
 
-    parts = message.text.split(maxsplit=3)
-    if len(parts) < 3:
+    parts = message.text.split(maxsplit=2)
+    if len(parts) < 2:
         await message.reply(
             "**Foydalanish:**\n"
-            "`/addchannel <channel_id> <target_chat_id> [label]`\n\n"
+            "`/addchannel <channel_id> [target_chat_id] [label]`\n\n"
+            "Qo'shilgan kanaldan foydalanuvchilar kontent ololmaydi.\n"
+            "`target_chat_id` ixtiyoriy: berilsa, yangi postlar shu chatga nusxalanadi.\n\n"
             "**Misol:**\n"
-            "`/addchannel -1001234567890 123456789 Kurs kanali`"
+            "`/addchannel -1001234567890 Kurs kanali`"
         )
         return
 
     channel_id = _parse_channel_id(parts[1])
-    target_id = _parse_channel_id(parts[2])
-    label = parts[3] if len(parts) > 3 else ""
-
-    if channel_id is None or target_id is None:
-        await message.reply("❌ ID lar raqam bo'lishi kerak.")
+    if channel_id is None:
+        await message.reply("❌ Kanal ID raqam bo'lishi kerak.")
         return
+
+    # A numeric second argument is the copy target; anything else starts the label.
+    target_id, label = 0, parts[2].strip() if len(parts) > 2 else ""
+    if label:
+        first, _, rest = label.partition(" ")
+        try:
+            target_id, label = int(first), rest.strip()
+        except ValueError:
+            pass
 
     ch = await _channel_monitor.add_channel(channel_id, target_id, label)
     _enabled_text = "Yoqilgan" if ch.enabled else "O'chirilgan"
+    _copy_text = f"`{ch.target_chat_id}`" if ch.target_chat_id else "yo'q (faqat himoya)"
     await message.reply(
-        f"✅ **Kanal qo'shildi**\n\n"
-        f"Manba: `{ch.channel_id}`\n"
-        f"Target: `{ch.target_chat_id}`\n"
+        f"✅ **Kanal himoyalandi**\n\n"
+        f"Kanal: `{ch.channel_id}`\n"
+        f"Nusxa: {_copy_text}\n"
         f"Label: {ch.label or '—'}\n"
-        f"Holat: {_enabled_text}"
+        f"Holat: {_enabled_text}\n\n"
+        f"Foydalanuvchilar bu kanaldan kontent ololmaydi."
     )
 
 
@@ -1552,18 +1562,16 @@ async def cmd_channels(client: Client, message: Message):
 
     channels = _channel_monitor.get_all()
     if not channels:
-        await message.reply("📋 Hech qanday kanal kuzatilmayapti.\n\n`/addchannel` bilan qo'shing.")
+        await message.reply("📋 Hech qanday kanal himoyalanmagan.\n\n`/addchannel` bilan qo'shing.")
         return
 
-    lines = ["📋 **Kuzatilayotgan kanallar**\n"]
+    lines = ["📋 **Himoyalangan kanallar**\n"]
     for i, ch in enumerate(channels, 1):
         status = "✅" if ch.enabled else "❌"
-        lines.append(
-            f"{i}. {status} `{ch.channel_id}`\n"
-            f"   → `{ch.target_chat_id}`"
-            f"{f' ({ch.label})' if ch.label else ''}\n"
-            f"   Oxirgi: `{ch.last_forwarded_id}`"
-        )
+        line = f"{i}. {status} `{ch.channel_id}`{f' ({ch.label})' if ch.label else ''}"
+        if ch.target_chat_id:
+            line += f"\n   Nusxa → `{ch.target_chat_id}`, oxirgi: `{ch.last_forwarded_id}`"
+        lines.append(line)
 
     await message.reply("\n".join(lines))
 

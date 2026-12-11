@@ -85,6 +85,7 @@ def _safe_session_fp(session_string: Optional[str]) -> str:
 
 
 from config import API_ID, API_HASH, OWNER_ID, OWNER_USERNAME, TEMP_DOWNLOAD_DIR
+from TechVJ.force_sub_handler import check_force_sub
 from database.async_db import async_db
 
 from TechVJ.file_splitter import (
@@ -4315,6 +4316,9 @@ async def comment_analyzer_command(client: Client, message: Message):
         await message.reply(get_string(user_id, 'comment_url_invalid', value_0=get_string(user_id, "url_invalid")))
         return
     
+    if not await check_force_sub(client, message):
+        return
+
     # Check user session
     user_data = await async_db.find_user(user_id)
     if not get(user_data, 'logged_in', False) or not user_data.get('session'):
@@ -4663,7 +4667,7 @@ async def _dispatch_with_priority(
     "enable_global_sessions", "disable_global_sessions",
     "premium", "setpremium", "removepremium", "premiumstatus", "checkpremium",
     "add_premium_session", "remove_premium_session",
-    "addchannel", "removechannel", "channels", "togglechannel", "grab", "failed_logs",
+    "addchannel", "removechannel", "channels", "togglechannel", "grab", "failed_logs", "forcesub",
     "uploadsetting", "split_media", "dlsession",
     "usersdata", "userdata", "userdata_status", "userdata_resume", "userdata_cancel",
 ]))
@@ -4722,6 +4726,9 @@ async def _save_request(client: Client, message: Message, url: str, only_group_p
             return
         
         user_id = message.from_user.id
+        # Order: maintenance → ban → forced subscription → channel/rate/role checks.
+        if not await check_force_sub(client, message):
+            return
         _restricted_ok, _restricted_msg = await _validate_restricted_channel_request(
             client,
             parsed,

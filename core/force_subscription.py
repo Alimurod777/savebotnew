@@ -1,578 +1,185 @@
+"""Majburiy obuna: owner belgilagan kanallarga a'zolikni tekshirish.
+
+Sozlama `data/force_sub.json` da saqlanadi va owner buyrug'i (`/forcesub`)
+orqali boshqariladi; UI va buyruqlar `TechVJ/force_sub_handler.py` da.
+
+Tekshiruv bot client orqali `get_chat_member` bilan bajariladi, shuning uchun
+bot har bir kanalda admin bo'lishi kerak. Kanal sozlamasi buzilgan bo'lsa
+(bot admin emas, kanal topilmadi) foydalanuvchi bloklanmaydi: o'sha kanal
+o'tkazib yuboriladi va muammo `problems` da qayd etiladi.
 """
-core/force_subscription.py - Majburiy obuna tekshiruvi
+from __future__ import annotations
 
-XUSUSIYATLAR:
-1. Bir yoki bir nechta kanal/guruhga majburiy obuna
-2. Config orqali sozlash
-3. Bot admin bo'lmasa - foydalanuvchiga xabar
-4. Shaxsiy va ommaviy kanallarni qo'llab-quvvatlash
-5. Kanallar ro'yxati bo'sh bo'lsa - tekshirmaydi
-
-FOYDALANISH:
-    from core.force_subscription import check_subscription, force_subscribe_decorator
-    
-    # Decorator bilan
-    @force_subscribe_decorator
-    async def my_handler(client, message):
-        ...
-    
-    # Yoki manual
-    is_subscribed, missing = await check_subscription(bot, user_id)
-    if not is_subscribed:
-        await send_subscription_prompt(message, missing)
-"""
-
+import json
 import logging
-from typing import List, Tuple, Optional, Union
-from functools import wraps
-from dataclasses import dataclass
-from enum import Enum
+import os
+import tempfile
+import time
+from dataclasses import asdict, dataclass
+from pathlib import Path
+from typing import Dict, List, Optional, Union
 
-from wzgram import Client
-from wzgram.types import Message, InlineKeyboardMarkup, InlineKeyboardButton, ChatMember
-from wzgram.enums import ChatMemberStatus, ChatType
-from wzgram.errors import (
-    UserNotParticipant,
-    ChannelPrivate,
-    ChannelInvalid,
-    PeerIdInvalid,
-    ChatAdminRequired,
-    ChatWriteForbidden,
-    UsernameInvalid,
-    UsernameNotOccupied,
-    RPCError,
-)
+from wzgram.enums import ChatMemberStatus
+from wzgram.errors import UserNotParticipant
 
 logger = logging.getLogger(__name__)
 
+SETTINGS_PATH = Path('data/force_sub.json')
+# Only a confirmed subscription is remembered, so "Tekshirish" always rechecks.
+CACHE_TTL = 300
+CACHE_LIMIT = 50_000
+PROBLEM_LOG_INTERVAL = 3600
 
-# ==================== CONFIGURATION ====================
+_MEMBER_STATUSES = frozenset({
+    ChatMemberStatus.OWNER,
+    ChatMemberStatus.ADMINISTRATOR,
+    ChatMemberStatus.MEMBER,
+})
 
-@dataclass
+
+@dataclass(frozen=True)
 class ForceSubChannel:
-    """Majburiy obuna kanali/guruhi."""
-    chat_id: Union[int, str]  # ID yoki @username
-    title: str = ""           # Ko'rsatiladigan nom
-    invite_link: str = ""     # Qo'shilish havolasi
-    
-    def __post_init__(self):
-        # Username bo'lsa @ qo'shish
-        if isinstance(self.chat_id, str) and not self.chat_id.startswith('@') and not self.chat_id.startswith('-'):
-            self.chat_id = f"@{self.chat_id}"
+    chat_id: int
+    title: str = ''
+    invite_link: str = ''
+
+    @classmethod
+    def from_dict(cls, data: dict) -> 'ForceSubChannel':
+        chat_id = data['chat_id']
+        if type(chat_id) is not int:
+            raise ValueError('Invalid force subscription chat id')
+        return cls(chat_id, str(data.get('title') or ''), str(data.get('invite_link') or ''))
 
 
-class SubCheckResult(Enum):
-    """Obuna tekshiruvi natijasi."""
-    SUBSCRIBED = "subscribed"           # Obunachi
-    NOT_SUBSCRIBED = "not_subscribed"   # Obuna emas
-    BOT_NOT_ADMIN = "bot_not_admin"     # Bot admin emas
-    CHANNEL_INVALID = "channel_invalid" # Kanal topilmadi
-    ERROR = "error"                     # Boshqa xato
+class ForceSubscription:
+    def __init__(self, path: Optional[Path] = None):
+        self.path = Path(path) if path else SETTINGS_PATH
+        self.enabled = True
+        self.channels: List[ForceSubChannel] = []
+        # user_id -> monotonic expiry of a confirmed subscription
+        self._confirmed: Dict[int, float] = {}
+        # chat_id -> (error name, monotonic time last logged)
+        self.problems: Dict[int, tuple] = {}
+        # Newly seen problems waiting to be reported to the owner.
+        self.alerts: List[tuple] = []
+
+    # ── Storage ──────────────────────────────────────────────────
+
+    def load(self) -> None:
+        self._confirmed.clear()
+        self.problems.clear()
+        try:
+            data = json.loads(self.path.read_text(encoding='utf-8'))
+            self.enabled = data.get('enabled', True) is True
+            self.channels = [ForceSubChannel.from_dict(item) for item in data.get('channels', [])]
+        except FileNotFoundError:
+            self.enabled, self.channels = True, []
+        except (OSError, ValueError, KeyError, TypeError, AttributeError):
+            # A damaged file must not lock every user out of the bot.
+            logger.warning('Cannot read force subscription settings; check disabled')
+            self.enabled, self.channels = False, []
+
+    def _save(self) -> None:
+        self.path.parent.mkdir(parents=True, exist_ok=True)
+        fd, name = tempfile.mkstemp(prefix='.force_sub-', dir=str(self.path.parent))
+        try:
+            with os.fdopen(fd, 'w', encoding='utf-8') as output:
+                json.dump({'enabled': self.enabled,
+                           'channels': [asdict(channel) for channel in self.channels]},
+                          output, ensure_ascii=False)
+                output.flush()
+                os.fsync(output.fileno())
+            os.replace(name, self.path)
+        finally:
+            if os.path.exists(name):
+                os.unlink(name)
+        self._confirmed.clear()
+        self.problems.clear()
+
+    def add(self, channel: ForceSubChannel) -> None:
+        self.channels = [item for item in self.channels if item.chat_id != channel.chat_id] + [channel]
+        self._save()
+
+    def remove(self, chat_id: int) -> bool:
+        kept = [item for item in self.channels if item.chat_id != chat_id]
+        if len(kept) == len(self.channels):
+            return False
+        self.channels = kept
+        self._save()
+        return True
+
+    def set_enabled(self, enabled: bool) -> None:
+        self.enabled = bool(enabled)
+        self._save()
+
+    @property
+    def active(self) -> bool:
+        return self.enabled and bool(self.channels)
+
+    # ── Membership check ─────────────────────────────────────────
+
+    async def _is_member(self, bot, user_id: int, channel: ForceSubChannel) -> bool:
+        try:
+            member = await bot.get_chat_member(channel.chat_id, user_id)
+        except UserNotParticipant:
+            return False
+        except Exception as error:
+            # Bot is not an admin there, the channel is gone, or Telegram is
+            # rate limiting: none of these is the user's fault.
+            self._note_problem(channel.chat_id, error)
+            return True
+        self.problems.pop(channel.chat_id, None)
+        if member.status in _MEMBER_STATUSES:
+            return True
+        return member.status == ChatMemberStatus.RESTRICTED and bool(getattr(member, 'is_member', False))
+
+    def _note_problem(self, chat_id: int, error: Exception) -> None:
+        name = type(error).__name__
+        now = time.monotonic()
+        previous = self.problems.get(chat_id)
+        if previous and previous[0] == name and now - previous[1] < PROBLEM_LOG_INTERVAL:
+            return
+        self.problems[chat_id] = (name, now)
+        self.alerts.append((chat_id, name))
+        logger.warning('Force subscription check skipped for %s: %s', chat_id, name)
+
+    async def missing(self, bot, user_id: int, use_cache: bool = True) -> List[ForceSubChannel]:
+        """Channels the user still has to join; empty when access is allowed."""
+        if not self.active:
+            return []
+        now = time.monotonic()
+        if use_cache and self._confirmed.get(user_id, 0) > now:
+            return []
+        missing = [channel for channel in list(self.channels)
+                   if not await self._is_member(bot, user_id, channel)]
+        if missing:
+            self._confirmed.pop(user_id, None)
+            return missing
+        if len(self._confirmed) >= CACHE_LIMIT:
+            self._confirmed = {uid: expiry for uid, expiry in self._confirmed.items() if expiry > now}
+            if len(self._confirmed) >= CACHE_LIMIT:
+                self._confirmed.clear()
+        self._confirmed[user_id] = now + CACHE_TTL
+        return []
 
 
-@dataclass
-class ChannelCheckResult:
-    """Bitta kanal tekshiruvi natijasi."""
-    channel: ForceSubChannel
-    status: SubCheckResult
-    error_message: str = ""
-
-
-# ==================== MAIN FUNCTIONS ====================
-
-async def get_channel_info(
-    bot: Client,
-    chat_id: Union[int, str]
-) -> Tuple[Optional[dict], Optional[str]]:
-    """
-    Kanal ma'lumotlarini olish.
-    
-    Returns:
-        (info_dict, error_message)
-    """
-    try:
-        chat = await bot.get_chat(chat_id)
-        
-        # Invite link olish
-        invite_link = ""
-        if chat.username:
-            invite_link = f"https://t.me/{chat.username}"
-        elif hasattr(chat, 'invite_link') and chat.invite_link:
-            invite_link = chat.invite_link
-        
-        return {
-            'id': chat.id,
-            'title': chat.title or chat.first_name or str(chat.id),
-            'username': chat.username,
-            'type': chat.type,
-            'invite_link': invite_link,
-        }, None
-        
-    except (ChannelPrivate, ChannelInvalid, PeerIdInvalid):
-        return None, "Kanal topilmadi yoki mavjud emas"
-    except (UsernameInvalid, UsernameNotOccupied):
-        return None, "Username noto'g'ri yoki band emas"
-    except Exception as e:
-        logger.error(f"get_channel_info error: {e}")
-        return None, str(e)
-
-
-async def check_bot_is_admin(
-    bot: Client,
-    chat_id: Union[int, str]
-) -> Tuple[bool, str]:
-    """
-    Bot kanalda admin ekanligini tekshirish.
-    
-    Returns:
-        (is_admin, error_message)
-    """
-    try:
-        bot_user = await bot.get_me()
-        member = await bot.get_chat_member(chat_id, bot_user.id)
-        
-        admin_statuses = {
-            ChatMemberStatus.OWNER,
-            ChatMemberStatus.ADMINISTRATOR,
-        }
-        
-        is_admin = member.status in admin_statuses
-        
-        if not is_admin:
-            return False, "Bot bu kanalda admin emas"
-        
-        return True, ""
-        
-    except (ChatAdminRequired, ChatWriteForbidden):
-        return False, "Bot bu kanalda admin emas"
-    except (ChannelPrivate, ChannelInvalid, PeerIdInvalid):
-        return False, "Kanal topilmadi"
-    except Exception as e:
-        logger.error(f"check_bot_is_admin error: {e}")
-        return False, str(e)
-
-
-async def check_user_subscription(
-    bot: Client,
-    user_id: int,
-    channel: ForceSubChannel
-) -> ChannelCheckResult:
-    """
-    Foydalanuvchi kanalga obuna ekanligini tekshirish.
-    
-    Args:
-        bot: Bot client
-        user_id: Foydalanuvchi ID
-        channel: Tekshiriladigan kanal
-    
-    Returns:
-        ChannelCheckResult
-    """
-    chat_id = channel.chat_id
-    
-    try:
-        # Avval bot admin ekanligini tekshirish
-        is_admin, admin_error = await check_bot_is_admin(bot, chat_id)
-        if not is_admin:
-            return ChannelCheckResult(
-                channel=channel,
-                status=SubCheckResult.BOT_NOT_ADMIN,
-                error_message=admin_error
-            )
-        
-        # Foydalanuvchi statusini tekshirish
-        member = await bot.get_chat_member(chat_id, user_id)
-        
-        # Obunachi statuslari
-        subscribed_statuses = {
-            ChatMemberStatus.OWNER,
-            ChatMemberStatus.ADMINISTRATOR,
-            ChatMemberStatus.MEMBER,
-        }
-        
-        if member.status in subscribed_statuses:
-            return ChannelCheckResult(
-                channel=channel,
-                status=SubCheckResult.SUBSCRIBED
-            )
-        else:
-            # RESTRICTED, LEFT, BANNED
-            return ChannelCheckResult(
-                channel=channel,
-                status=SubCheckResult.NOT_SUBSCRIBED
-            )
-    
-    except UserNotParticipant:
-        return ChannelCheckResult(
-            channel=channel,
-            status=SubCheckResult.NOT_SUBSCRIBED
-        )
-    
-    except (ChannelPrivate, ChannelInvalid, PeerIdInvalid):
-        return ChannelCheckResult(
-            channel=channel,
-            status=SubCheckResult.CHANNEL_INVALID,
-            error_message="Kanal topilmadi yoki mavjud emas"
-        )
-    
-    except (ChatAdminRequired, ChatWriteForbidden):
-        return ChannelCheckResult(
-            channel=channel,
-            status=SubCheckResult.BOT_NOT_ADMIN,
-            error_message="Bot bu kanalda admin emas"
-        )
-    
-    except Exception as e:
-        logger.error(f"check_user_subscription error for {chat_id}: {e}")
-        return ChannelCheckResult(
-            channel=channel,
-            status=SubCheckResult.ERROR,
-            error_message=str(e)
-        )
-
-
-async def check_subscription(
-    bot: Client,
-    user_id: int,
-    channels: List[ForceSubChannel]
-) -> Tuple[bool, List[ChannelCheckResult]]:
-    """
-    Foydalanuvchining barcha kanallarga obunasini tekshirish.
-    
-    Args:
-        bot: Bot client
-        user_id: Foydalanuvchi ID
-        channels: Tekshiriladigan kanallar ro'yxati
-    
-    Returns:
-        (all_subscribed, list_of_results)
-    """
-    if not channels:
-        return True, []
-    
-    results = []
-    all_subscribed = True
-    
-    for channel in channels:
-        result = await check_user_subscription(bot, user_id, channel)
-        results.append(result)
-        
-        if result.status != SubCheckResult.SUBSCRIBED:
-            all_subscribed = False
-    
-    return all_subscribed, results
-
-
-# ==================== UI FUNCTIONS ====================
-
-def build_subscription_keyboard(
-    results: List[ChannelCheckResult],
-    check_button_text: str = "✅ Tekshirish"
-) -> InlineKeyboardMarkup:
-    """
-    Obuna tugmalarini yaratish.
-    
-    Args:
-        results: Tekshiruv natijalari
-        check_button_text: Tekshirish tugmasi matni
-    
-    Returns:
-        InlineKeyboardMarkup
-    """
-    buttons = []
-    
-    for result in results:
-        if result.status == SubCheckResult.NOT_SUBSCRIBED:
-            channel = result.channel
-            
-            # Havola aniqlash
-            if channel.invite_link:
-                url = channel.invite_link
-            elif isinstance(channel.chat_id, str) and channel.chat_id.startswith('@'):
-                url = f"https://t.me/{channel.chat_id[1:]}"
-            else:
-                # Shaxsiy kanal - invite link kerak
-                continue
-            
-            title = channel.title or "Kanal"
-            buttons.append([
-                InlineKeyboardButton(f"➕ {title}", url=url)
-            ])
-    
-    # Tekshirish tugmasi
-    if buttons:
-        buttons.append([
-            InlineKeyboardButton(check_button_text, callback_data="force_sub_check")
-        ])
-    
-    return InlineKeyboardMarkup(buttons) if buttons else None
-
-
-def build_subscription_message(
-    results: List[ChannelCheckResult],
-    owner_username: str = None
-) -> str:
-    """
-    Obuna xabarini yaratish.
-    
-    Args:
-        results: Tekshiruv natijalari
-        owner_username: Admin username (xato bo'lganda ko'rsatish uchun)
-    
-    Returns:
-        Xabar matni
-    """
-    lines = ["🔒 **Botdan foydalanish uchun quyidagi kanallarga obuna bo'ling:**\n"]
-    
-    not_subscribed = []
-    bot_not_admin = []
-    errors = []
-    
-    for result in results:
-        if result.status == SubCheckResult.NOT_SUBSCRIBED:
-            not_subscribed.append(result)
-        elif result.status == SubCheckResult.BOT_NOT_ADMIN:
-            bot_not_admin.append(result)
-        elif result.status in (SubCheckResult.CHANNEL_INVALID, SubCheckResult.ERROR):
-            errors.append(result)
-    
-    # Obuna bo'lmagan kanallar
-    if not_subscribed:
-        for i, result in enumerate(not_subscribed, 1):
-            title = result.channel.title or f"Kanal {i}"
-            lines.append(f"  {i}. {title}")
-    
-    # Bot admin emas
-    if bot_not_admin:
-        lines.append("\n⚠️ **Bot quyidagi kanallarda admin emas:**")
-        for result in bot_not_admin:
-            title = result.channel.title or str(result.channel.chat_id)
-            lines.append(f"  • {title}")
-        
-        if owner_username:
-            lines.append(f"\n📞 Admin bilan bog'laning: @{owner_username}")
-    
-    # Xatolar
-    if errors:
-        lines.append("\n❌ **Xato yuz berdi:**")
-        for result in errors:
-            lines.append(f"  • {result.error_message}")
-        
-        if owner_username:
-            lines.append(f"\n📞 Admin bilan bog'laning: @{owner_username}")
-    
-    lines.append("\n✅ Obuna bo'lgach, \"Tekshirish\" tugmasini bosing.")
-    
-    return "\n".join(lines)
-
-
-async def send_subscription_prompt(
-    message: Message,
-    results: List[ChannelCheckResult],
-    owner_username: str = None
-) -> Optional[Message]:
-    """
-    Obuna so'rovini yuborish.
-    
-    Args:
-        message: Foydalanuvchi xabari
-        results: Tekshiruv natijalari
-        owner_username: Admin username
-    
-    Returns:
-        Yuborilgan xabar
-    """
-    text = build_subscription_message(results, owner_username)
-    keyboard = build_subscription_keyboard(results)
-    
-    try:
-        return await message.reply(
-            text,
-            reply_markup=keyboard,
-            disable_web_page_preview=True
-        )
-    except Exception as e:
-        logger.error(f"send_subscription_prompt error: {e}")
+def parse_chat_reference(raw: str) -> Optional[Union[int, str]]:
+    """Owner input to a get_chat argument: -100 id, bare id, @username or t.me link."""
+    value = raw.strip()
+    for prefix in ('https://t.me/', 'http://t.me/', 't.me/'):
+        if value.startswith(prefix):
+            value = value[len(prefix):].strip('/')
+            break
+    if not value or value.startswith('+') or '/' in value:
         return None
+    try:
+        number = int(value)
+    except ValueError:
+        return value if value.startswith('@') else f'@{value}'
+    if number > 0:
+        return int(f'-100{number}')
+    return number
 
 
-# ==================== DECORATOR ====================
-
-def force_subscribe_decorator(
-    channels: List[ForceSubChannel] = None,
-    owner_username: str = None,
-    skip_admins: bool = True,
-    admin_ids: List[int] = None
-):
-    """
-    Majburiy obuna decorator.
-    
-    Args:
-        channels: Kanallar ro'yxati (None bo'lsa config'dan oladi)
-        owner_username: Admin username
-        skip_admins: Adminlarni tekshirmaslik
-        admin_ids: Admin ID'lar ro'yxati
-    
-    Usage:
-        @app.on_message(filters.command("start"))
-        @force_subscribe_decorator(channels=FORCE_SUB_CHANNELS)
-        async def start_handler(client, message):
-            ...
-    """
-    def decorator(func):
-        @wraps(func)
-        async def wrapper(client: Client, message: Message, *args, **kwargs):
-            user_id = message.from_user.id if message.from_user else None
-            
-            if not user_id:
-                return await func(client, message, *args, **kwargs)
-            
-            # Admin tekshiruvi
-            if skip_admins and admin_ids and user_id in admin_ids:
-                return await func(client, message, *args, **kwargs)
-            
-            # Kanallar ro'yxati
-            check_channels = channels
-            if not check_channels:
-                # Config'dan olish
-                from core.force_subscription import get_force_sub_channels
-                check_channels = get_force_sub_channels()
-            
-            if not check_channels:
-                # Kanallar yo'q - tekshirmaslik
-                return await func(client, message, *args, **kwargs)
-            
-            # Tekshirish
-            is_subscribed, results = await check_subscription(client, user_id, check_channels)
-            
-            if is_subscribed:
-                return await func(client, message, *args, **kwargs)
-            
-            # Obuna emas
-            await send_subscription_prompt(message, results, owner_username)
-            return None
-        
-        return wrapper
-    return decorator
-
-
-# ==================== CONFIG HELPERS ====================
-
-# Config'dan o'qiladigan global o'zgaruvchilar
-_FORCE_SUB_CHANNELS: List[ForceSubChannel] = []
-_FORCE_SUB_ENABLED: bool = False
-
-
-def configure_force_subscription(
-    channels: List[Union[dict, ForceSubChannel, str, int]] = None,
-    enabled: bool = True
-) -> None:
-    """
-    Majburiy obunani sozlash.
-    
-    Args:
-        channels: Kanallar ro'yxati
-            - dict: {'chat_id': ..., 'title': ..., 'invite_link': ...}
-            - ForceSubChannel object
-            - str: username yoki invite link
-            - int: chat_id
-        enabled: Yoqish/o'chirish
-    
-    Usage:
-        configure_force_subscription([
-            {'chat_id': '@mychannel', 'title': 'My Channel'},
-            {'chat_id': -1001234567890, 'title': 'Private Channel', 'invite_link': 'https://t.me/+xxx'},
-        ])
-    """
-    global _FORCE_SUB_CHANNELS, _FORCE_SUB_ENABLED
-    
-    _FORCE_SUB_ENABLED = enabled
-    _FORCE_SUB_CHANNELS = []
-    
-    if not channels or not enabled:
-        return
-    
-    for item in channels:
-        if isinstance(item, ForceSubChannel):
-            _FORCE_SUB_CHANNELS.append(item)
-        elif isinstance(item, dict):
-            _FORCE_SUB_CHANNELS.append(ForceSubChannel(**item))
-        elif isinstance(item, (str, int)):
-            _FORCE_SUB_CHANNELS.append(ForceSubChannel(chat_id=item))
-
-
-def get_force_sub_channels() -> List[ForceSubChannel]:
-    """Sozlangan kanallar ro'yxatini olish."""
-    return _FORCE_SUB_CHANNELS if _FORCE_SUB_ENABLED else []
-
-
-def is_force_sub_enabled() -> bool:
-    """Majburiy obuna yoqilganligini tekshirish."""
-    return _FORCE_SUB_ENABLED and len(_FORCE_SUB_CHANNELS) > 0
-
-
-# ==================== CALLBACK HANDLER ====================
-
-async def handle_force_sub_callback(
-    client: Client,
-    callback_query,
-    channels: List[ForceSubChannel] = None,
-    owner_username: str = None
-) -> bool:
-    """
-    "Tekshirish" tugmasi callback handler.
-    
-    Args:
-        client: Bot client
-        callback_query: Callback query
-        channels: Kanallar (None bo'lsa config'dan)
-        owner_username: Admin username
-    
-    Returns:
-        True agar obuna bo'lsa, False aks holda
-    """
-    user_id = callback_query.from_user.id
-    
-    check_channels = channels or get_force_sub_channels()
-    
-    if not check_channels:
-        await callback_query.answer("✅ Tekshiruv o'tkazildi", show_alert=False)
-        return True
-    
-    is_subscribed, results = await check_subscription(client, user_id, check_channels)
-    
-    if is_subscribed:
-        await callback_query.answer("✅ Obuna tasdiqlandi! Endi botdan foydalanishingiz mumkin.", show_alert=True)
-        
-        # Xabarni o'chirish yoki yangilash
-        try:
-            await callback_query.message.delete()
-        except Exception:
-            try:
-                await callback_query.message.edit_text("✅ Obuna tasdiqlandi!")
-            except Exception:
-                pass
-        
-        return True
-    else:
-        # Hali ham obuna emas
-        not_sub_count = sum(1 for r in results if r.status == SubCheckResult.NOT_SUBSCRIBED)
-        await callback_query.answer(
-            f"❌ Hali {not_sub_count} ta kanalga obuna bo'lmagansiz!",
-            show_alert=True
-        )
-        
-        # Xabarni yangilash
-        text = build_subscription_message(results, owner_username)
-        keyboard = build_subscription_keyboard(results)
-        
-        try:
-            await callback_query.message.edit_text(
-                text,
-                reply_markup=keyboard,
-                disable_web_page_preview=True
-            )
-        except Exception:
-            pass
-        
-        return False
+force_subscription = ForceSubscription()
+force_subscription.load()

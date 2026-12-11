@@ -23,6 +23,7 @@ FILES = {
     'premium_relay': Path('data/premium/relay.json'),
     'system_session': Path('data/premium/system_session.json'),
     'download_sessions': Path('data/download_sessions.json'),
+    'force_sub': Path('data/force_sub.json'),
 }
 
 
@@ -162,6 +163,8 @@ class OwnerSettings:
             bot_archive_settings._enabled = self.values['archive_policy']['enabled']
         from core.channel_monitor import channel_monitor
         channel_monitor.load()
+        from core.force_subscription import force_subscription
+        force_subscription.load()
 
     async def checkpoint(self, before=None):
         if self.bot_id is None:

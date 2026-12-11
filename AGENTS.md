@@ -907,3 +907,14 @@ relay_uploader.reload_sessions(strings)  # hot-reload
 - savebotnew-wzgram-sync papkasi/worktree yaratilmansin. GitHubga push qilish
   bilan birga asosiy lokal Wzgram papkasi ham yangilangan bo‘lsin.
 - Foydalanuvchining aniq talabi: .env fayllariga tegmang.
+
+### Majburiy obuna (2026-12-10)
+- Owner-only `/forcesub` (status, add, remove, on|off); sozlama `data/force_sub.json`
+  va owner settings orqali MongoDBga ko'chadi. ENV orqali sozlanmaydi.
+- Tekshiruv tartibi: maintenance → ban → majburiy obuna → qolgan governance.
+  Havola, `/only`, `/comment`, `/post`, `/group` tekshiriladi; `/start`, `/help`,
+  login va til buyruqlari ochiq. Owner tekshirilmaydi.
+- Bot kanalda admin bo'lishi shart. Kanalni tekshirib bo'lmasa foydalanuvchi
+  bloklanmaydi (fail-open), ownerga bir marta xabar boradi.
+- Faqat tasdiqlangan a'zolik 5 daqiqa eslab qolinadi; har bir majburiy kanalda
+  qo'shilish havolasi bo'lishi shart (havolasiz kanal qo'shilmaydi).

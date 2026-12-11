@@ -771,6 +771,10 @@ async def post_command_handler(client: Client, message: Message):
         )
         return
     
+    from TechVJ.force_sub_handler import check_force_sub
+    if not await check_force_sub(client, message):
+        return
+
     # Check if user has session
     user_data = await async_db.find_user(user_id)
     if not get(user_data, 'logged_in', False) or not user_data.get('session'):

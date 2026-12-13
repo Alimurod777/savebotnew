@@ -51,6 +51,41 @@ def test_document_upload_uses_video_metadata_and_worker(monkeypatch, filename, m
     asyncio.run(run())
 
 
+@pytest.mark.parametrize('kinds,expected', [
+    ((True, True), 'Video'),      # ordinary video
+    ((True, False), 'Video'),     # silent video
+    ((False, True), 'Audio'),     # sound only, labelled video/mp4
+    ((False, False), 'Document'), # neither picture nor sound
+    (None, 'Video'),              # cannot be probed: keep the label
+])
+def test_video_labelled_document_is_sent_as_what_the_file_contains(monkeypatch, kinds, expected):
+    async def run():
+        msg = SimpleNamespace(document=SimpleNamespace(file_name=None, mime_type='video/mp4'))
+        monkeypatch.setattr(save, '_probe_stream_kinds', lambda path: kinds)
+        monkeypatch.setattr(save, '_get_local_video_artifacts', AsyncMock(return_value=({}, None)))
+        monkeypatch.setattr(save, 'get_thumbnail', AsyncMock(return_value=None))
+        kind, _, _ = await save._prepare_local_upload(None, msg, 'Document', '/tmp/document_1871')
+        assert kind == expected
+        uploader = SimpleNamespace(send_video=AsyncMock(), send_audio=AsyncMock(), send_document=AsyncMock())
+        await make_send_fn(777, kind, '/tmp/document_1871', {})(uploader)
+        sent = {'Video': uploader.send_video, 'Audio': uploader.send_audio, 'Document': uploader.send_document}
+        for name, method in sent.items():
+            assert method.await_count == (1 if name == expected else 0)
+    asyncio.run(run())
+
+
+def test_stream_probe_reads_picture_and_sound(monkeypatch):
+    from TechVJ import ffmpeg_utils
+    for info, kinds in [
+        ({'duration': 139.3, 'audio_codec': 'opus'}, (False, True)),
+        ({'duration': 5.0, 'width': 640, 'height': 360, 'audio_codec': 'aac'}, (True, True)),
+        ({'duration': 5.0, 'width': 0, 'height': 0}, (False, False)),
+        (None, None),
+    ]:
+        monkeypatch.setattr(ffmpeg_utils, 'get_video_info', lambda path, info=info: info)
+        assert save._probe_stream_kinds('/tmp/x') == kinds
+
+
 def test_video_document_uses_source_thumb_when_local_thumb_unavailable(monkeypatch):
     async def run():
         msg = SimpleNamespace(document=SimpleNamespace(file_name='tekshirish.mp4', mime_type='video/mp4'))

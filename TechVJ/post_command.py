@@ -432,7 +432,7 @@ def get_media_type_str(media_type: MessageMediaType) -> str:
         MessageMediaType.VENUE: "venue",
         MessageMediaType.DICE: "dice",
         MessageMediaType.GAME: "game",
-        MessageMediaType.WEB_PAGE_PREVIEW: "web_page",
+        MessageMediaType.WEB_PAGE: "web_page",
     }
     return type_map.get(media_type, "unknown")
 
@@ -497,8 +497,8 @@ async def analyze_single_post(
             media_type = msg.media
             analysis.post_type = get_media_type_str(media_type)
 
-            # WEB_PAGE_PREVIEW: text is in msg.text, not msg.caption
-            if media_type == MessageMediaType.WEB_PAGE_PREVIEW:
+            # Link preview: text is in msg.text, not msg.caption
+            if media_type == MessageMediaType.WEB_PAGE:
                 if msg.text:
                     analysis.text = msg.text
                     analysis.entities = list(msg.entities) if msg.entities else None

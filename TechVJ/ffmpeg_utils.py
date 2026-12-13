@@ -274,6 +274,13 @@ def get_video_info(file_path):
                     'width': video_stream.get('width', 0),
                     'height': video_stream.get('height', 0),
                 })
+
+            audio_stream = next(
+                (s for s in data.get('streams', []) if s.get('codec_type') == 'audio'),
+                None
+            )
+            if audio_stream:
+                info['audio_codec'] = audio_stream.get('codec_name', '')
             
             return info
     except Exception:

@@ -23,6 +23,8 @@ from wzgram import Client
 from wzgram.types import Message
 from wzgram.errors import FloodWait, FileReferenceExpired, FileReferenceInvalid
 
+from core.media_naming import fallback_file_name
+
 logger = logging.getLogger(__name__)
 
 # Constants
@@ -138,7 +140,7 @@ class ResumableDownloader:
             file_name = media.file_name or f"video_{message.id}.mp4"
         elif message.document:
             media = message.document
-            file_name = media.file_name or f"document_{message.id}"
+            file_name = media.file_name or fallback_file_name("document", message.id, media)
         elif message.audio:
             media = message.audio
             file_name = media.file_name or f"audio_{message.id}.mp3"

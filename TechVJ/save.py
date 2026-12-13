@@ -1289,6 +1289,19 @@ async def _get_local_video_artifacts(video_path: str, source_msg=None) -> Tuple[
     return meta, thumb_path
 
 
+def _probe_stream_kinds(file_path: str) -> Optional[Tuple[bool, bool]]:
+    """(has_video, has_audio) of a local file, or None when it cannot be probed."""
+    try:
+        from TechVJ.ffmpeg_utils import get_video_info
+
+        info = get_video_info(file_path)
+    except Exception:
+        return None
+    if not info:
+        return None
+    return _positive_int(info.get("width")) is not None, bool(info.get("audio_codec"))
+
+
 async def _prepare_local_upload(acc, msg, msg_type: str, file_path: str):
     """Choose upload type without changing the source attachment classification."""
     document = getattr(msg, "document", None)
@@ -1297,6 +1310,11 @@ async def _prepare_local_upload(acc, msg, msg_type: str, file_path: str):
         filename = str(getattr(document, "file_name", "") or "")
         if mime.startswith("video/") or is_video_file(filename) or is_video_file(file_path):
             msg_type = "Video"
+            # The label can be wrong (e.g. a voice recording stored as video/mp4):
+            # a file without a picture must not be sent as a video.
+            kinds = await asyncio.to_thread(_probe_stream_kinds, file_path)
+            if kinds is not None and not kinds[0]:
+                msg_type = "Audio" if kinds[1] else "Document"
 
     video_meta = None
     thumb_path = None

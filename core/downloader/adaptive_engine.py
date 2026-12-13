@@ -40,6 +40,8 @@ from wzgram.errors import (
 )
 from wzgram.file_id import FileId, FileType, PHOTO_TYPES
 
+from core.media_naming import fallback_file_name
+
 logger = logging.getLogger(__name__)
 
 
@@ -864,7 +866,7 @@ class AdaptiveDownloadEngine:
         
         if message.document:
             media = message.document
-            file_name = media.file_name or f"doc_{message.id}"
+            file_name = media.file_name or fallback_file_name("doc", message.id, media)
         elif message.video:
             media = message.video
             file_name = media.file_name or f"video_{message.id}.mp4"

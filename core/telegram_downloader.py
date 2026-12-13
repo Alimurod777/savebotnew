@@ -37,6 +37,7 @@ FILE_REFERENCE_ERRORS = (FileReferenceExpired, FileReferenceEmpty, FileReference
 from wzgram.file_id import FileId, FileType, PHOTO_TYPES
 
 from core.models import DownloadTask, DownloadResult, SpeedTracker, ProgressEvent
+from core.media_naming import extension_for_mime
 from core.structured_log import op_log
 
 logger = logging.getLogger(__name__)
@@ -567,28 +568,7 @@ async def extract_file_info(
     # Get filename
     file_name = getattr(media, 'file_name', None)
     if not file_name:
-        ext = ""
-        mime = getattr(media, 'mime_type', '')
-        if mime:
-            ext_map = {
-                'video/mp4': '.mp4',
-                'video/x-matroska': '.mkv',
-                'video/webm': '.webm',
-                'audio/mpeg': '.mp3',
-                'audio/ogg': '.ogg',
-                'audio/mp4': '.m4a',
-                'audio/x-wav': '.wav',
-                'audio/flac': '.flac',
-                'image/jpeg': '.jpg',
-                'image/png': '.png',
-                'image/webp': '.webp',
-                'image/gif': '.gif',
-                'application/zip': '.zip',
-                'application/x-rar-compressed': '.rar',
-                'application/x-7z-compressed': '.7z',
-                'application/pdf': '.pdf',
-            }
-            ext = ext_map.get(mime, '')
+        ext = extension_for_mime(getattr(media, 'mime_type', ''))
         file_name = f"{media_type}_{file_unique_id}{ext}"
     
     # Build paths
